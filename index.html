@@ -88,6 +88,7 @@ h1{font:800 52px/1.05 "Barlow Condensed",sans-serif;margin:0 0 6px}
       <label>Gearbox <select id="oGears"><option value="5">5-speed</option><option value="6">6-speed</option></select></label>
       <label>Voice speed <select id="oRate"><option value="0.9">Calm</option><option value="1" selected>Normal</option><option value="1.15">Quick</option></select></label>
       <label>Road camera <select id="oCam"><option value="1">On</option><option value="0">Off (GPS only)</option></select></label>
+      <label>Detection <select id="oDet"><option value="accurate">Accurate</option><option value="fast">Fast (older phones)</option></select></label>
     </div>
     <button class="go" id="bGo">Start driving</button>
     <button class="go alt" id="bDemo" style="margin-top:10px">Try demo at home</button>
@@ -111,7 +112,7 @@ const S={gears:5,rate:1,camOn:true,demo:false,running:false,muted:false,
   traffic:'none',ahead:0,count:0,lastSay:'',lastSpokeAt:0,cool:{},
   model:null,stream:null,watch:null,wake:null,lastFix:null,loop:null};
 
-try{const p=JSON.parse(localStorage.getItem('codriver')||'{}');if(p.gears)$('oGears').value=p.gears;if(p.rate)$('oRate').value=p.rate;if(p.cam)$('oCam').value=p.cam}catch(e){}
+try{const p=JSON.parse(localStorage.getItem('codriver')||'{}');if(p.gears)$('oGears').value=p.gears;if(p.rate)$('oRate').value=p.rate;if(p.cam)$('oCam').value=p.cam;if(p.det)$('oDet').value=p.det}catch(e){}
 
 // Gear bands in km/h: UP[g] = speed to shift up from g, DOWN[g] = speed below which to drop from g
 const BANDS={
@@ -163,55 +164,88 @@ function startGps(){
 const VEH=new Set(['car','truck','bus','motorcycle','bicycle']);
 async function startCam(){
   try{
-    S.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}},audio:false});
+    S.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30,max:30}},audio:false});
     $('cam').srcObject=S.stream;await $('cam').play();
   }catch(e){S.camOn=false;$('cAhead').textContent='Camera: off';return}
   $('cAhead').textContent='Loading road model…';
   try{
-    let n=0;while(!window.cocoSsd&&n++<100)await new Promise(r=>setTimeout(r,100));
+    let n=0;while(!window.cocoSsd&&n++<150)await new Promise(r=>setTimeout(r,100));
     try{tf.enableProdMode();await tf.setBackend('webgl');await tf.ready()}catch(e){}
-    S.model=await cocoSsd.load({base:'lite_mobilenet_v2'});
-    S.detMs=120;
+    const base=S.detMode==='fast'?'lite_mobilenet_v2':'mobilenet_v2';
+    if(!S.model||S.modelBase!==base){S.model=await cocoSsd.load({base});S.modelBase=base}
+    S.detMs=200;S.tracks=[];
     $('cAhead').textContent='Ahead: watching';
     detectLoop();
-  }catch(e){$('cAhead').textContent='Road model failed to load';}
+  }catch(e){$('cAhead').textContent='Road model failed to load. Check internet.';}
 }
-const DC=document.createElement('canvas'),DX=DC.getContext('2d',{willReadFrequently:false});
+// The model always looks at a 300x300 picture. Feeding it a square cut of the road area
+// (instead of the whole squashed frame) makes vehicles bigger and easier to recognise.
+const DC=document.createElement('canvas'),DX=DC.getContext('2d');DC.width=DC.height=300;
+function roi(vw,vh){
+  const side=Math.min(vw,vh);
+  return{x:(vw-side)/2,y:Math.min(Math.max(vh*0.55-side/2,0),vh-side),side};
+}
+const GROUP=c=>VEH.has(c)?'veh':c==='person'?'person':null;
+function iou(a,b){const x1=Math.max(a[0],b[0]),y1=Math.max(a[1],b[1]),x2=Math.min(a[0]+a[2],b[0]+b[2]),y2=Math.min(a[1]+a[3],b[1]+b[3]);
+  const i=Math.max(0,x2-x1)*Math.max(0,y2-y1);return i/(a[2]*a[3]+b[2]*b[3]-i||1)}
+// follow each object across frames: needs to be seen twice (or once with high confidence) to count,
+// and is kept briefly if missed for a frame, so boxes don't flicker
+function track(preds){
+  const T=S.tracks;for(const t of T)t.hit=false;
+  for(const p of preds){
+    const g=GROUP(p.class);if(!g)continue;
+    if(g==='person'&&p.score<0.5)continue;
+    let best=null,bi=0.25;
+    for(const t of T){if(t.g!==g||t.hit)continue;const v=iou(t.bbox,p.bbox);if(v>bi){bi=v;best=t}}
+    if(best){best.bbox=best.bbox.map((n,i)=>n*0.4+p.bbox[i]*0.6);best.hits++;best.miss=0;best.hit=true;best.score=Math.max(p.score,best.score*0.9);best.class=p.class}
+    else T.push({g,class:p.class,bbox:p.bbox,score:p.score,hits:1,miss:0,hit:true});
+  }
+  for(const t of T)if(!t.hit)t.miss++;
+  S.tracks=T.filter(t=>t.miss<=2);
+  return S.tracks.filter(t=>t.hits>=2||t.score>=0.6);
+}
 async function detectLoop(){
   if(!S.running||!S.model)return;
   const v=$('cam');
   if(v.readyState>=2&&!document.hidden){
-    // run the model on a small copy of the frame: much faster than the full video
-    const vw=v.videoWidth,vh=v.videoHeight,dw=320,dh=Math.round(320*vh/vw);
-    if(DC.width!==dw||DC.height!==dh){DC.width=dw;DC.height=dh}
-    DX.drawImage(v,0,0,dw,dh);
+    const vw=v.videoWidth,vh=v.videoHeight,R=roi(vw,vh);
+    DX.drawImage(v,R.x,R.y,R.side,R.side,0,0,300,300);
     const t0=performance.now();
-    let preds=[];try{preds=await S.model.detect(DC,15,0.45)}catch(e){}
+    let preds=[];try{preds=await S.model.detect(DC,20,0.3)}catch(e){}
     S.detMs=S.detMs*0.7+(performance.now()-t0)*0.3;
-    const k=vw/dw;for(const p of preds)p.bbox=p.bbox.map(n=>n*k);
-    readTraffic(preds,vw,vh);
-    draw(preds,vw,vh);
+    const k=R.side/300;
+    for(const p of preds){const b=p.bbox;p.bbox=[b[0]*k+R.x,b[1]*k+R.y,b[2]*k,b[3]*k]}
+    const seen=track(preds);
+    readTraffic(seen,vw,vh);
+    draw(seen,vw,vh,R);
   }
-  // give the phone breathing room: wait longer if the model is slow on this device
-  setTimeout(detectLoop,Math.max(150,S.detMs*1.5));
+  setTimeout(detectLoop,Math.max(120,S.detMs*1.3));
 }
-function readTraffic(preds,w,h){
-  const veh=preds.filter(p=>VEH.has(p.class));
+function readTraffic(objs,w,h){
+  const veh=objs.filter(p=>p.g==='veh');
   let ahead=0,people=0;
-  for(const p of preds){const[x,,bw,bh]=p.bbox,cx=(x+bw/2)/w;
-    if(cx>0.3&&cx<0.7){if(VEH.has(p.class))ahead=Math.max(ahead,bh/h);if(p.class==='person'&&bh/h>0.25)people++}}
+  for(const p of objs){const[x,y,bw,bh]=p.bbox,cx=(x+bw/2)/w,bottom=(y+bh)/h;
+    // "ahead" = centre of the picture, in our lane; size = share of picture width taken up
+    if(cx>0.28&&cx<0.72){const size=bw/w;
+      if(p.g==='veh')ahead=Math.max(ahead,size);
+      if(p.g==='person'&&bottom>0.6)people++}}
   S.count=veh.length;S.ahead=ahead;S.people=people;
-  S.traffic=ahead>0.5?'close':veh.length>=5||ahead>0.3?'heavy':veh.length>=2?'light':'none';
+  S.traffic=ahead>0.55?'close':veh.length>=5||ahead>0.35?'heavy':veh.length>=2?'light':'none';
 }
-function draw(preds,w,h){
+function draw(objs,w,h,R){
   const c=$('ov'),r=c.getBoundingClientRect();
   if(c.width!==Math.round(r.width)||c.height!==Math.round(r.height)){c.width=r.width;c.height=r.height}
-  const g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);const s=Math.max(r.width/w,r.height/h),ox=(r.width-w*s)/2,oy=(r.height-h*s)/2;
-  g.lineWidth=3;g.font='600 14px Barlow';
-  for(const p of preds){if(!VEH.has(p.class)&&p.class!=='person')continue;
-    const[x,y,bw,bh]=p.bbox,cx=(x+bw/2)/w,near=cx>0.3&&cx<0.7&&bh/h>0.3;
-    g.strokeStyle=near?'#ff4d3a':'#4f8cff';g.strokeRect(ox+x*s,oy+y*s,bw*s,bh*s);
-    g.fillStyle=g.strokeStyle;g.fillText(p.class,ox+x*s+4,oy+y*s+16)}
+  const g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
+  const s=Math.max(r.width/w,r.height/h),ox=(r.width-w*s)/2,oy=(r.height-h*s)/2;
+  // faint frame showing the area being checked
+  g.strokeStyle='rgba(255,255,255,.25)';g.lineWidth=1;g.setLineDash([6,6]);g.strokeRect(ox+R.x*s,oy+R.y*s,R.side*s,R.side*s);g.setLineDash([]);
+  g.lineWidth=3;g.font='600 14px Barlow,sans-serif';
+  for(const p of objs){
+    const[x,y,bw,bh]=p.bbox,cx=(x+bw/2)/w,near=cx>0.28&&cx<0.72&&bw/w>0.35;
+    g.strokeStyle=near?'#ff4d3a':p.g==='person'?'#ffd23f':'#4f8cff';g.strokeRect(ox+x*s,oy+y*s,bw*s,bh*s);
+    const lbl=p.class+' '+Math.round(p.score*100)+'%';
+    g.fillStyle=g.strokeStyle;g.fillRect(ox+x*s,oy+y*s-18,g.measureText(lbl).width+8,18);
+    g.fillStyle='#000';g.fillText(lbl,ox+x*s+4,oy+y*s-4)}
 }
 
 // ---------- guidance brain ----------
@@ -275,8 +309,8 @@ function setGear(g){if(g===S.gear)return;S.gear=g;S.pendingGear=null;$('gear').t
 
 // ---------- start / stop ----------
 async function begin(demo){
-  S.gears=+$('oGears').value;S.rate=+$('oRate').value;S.camOn=$('oCam').value==='1';S.demo=demo;
-  try{localStorage.setItem('codriver',JSON.stringify({gears:S.gears,rate:S.rate,cam:$('oCam').value}))}catch(e){}
+  S.gears=+$('oGears').value;S.rate=+$('oRate').value;S.camOn=$('oCam').value==='1';S.detMode=$('oDet').value;S.demo=demo;
+  try{localStorage.setItem('codriver',JSON.stringify({gears:S.gears,rate:S.rate,cam:$('oCam').value,det:$('oDet').value}))}catch(e){}
   if(!window.isSecureContext&&!demo){$('err').textContent='Camera and GPS need a secure (https) address. Host this file on GitHub Pages, or tap "Try demo at home".';return}
   S.running=true;S.gear=0;S.speedHist=[];S.cool={};S.speed=0;
   $('start').classList.add('hidden');$('hud').classList.remove('hidden');$('demo').classList.toggle('on',demo);

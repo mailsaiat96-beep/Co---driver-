@@ -48,6 +48,17 @@ h1{font:800 52px/1.05 "Barlow Condensed",sans-serif;margin:0 0 6px}
 .road i:nth-child(2){animation-delay:-.4s}.road i:nth-child(3){animation-delay:-.8s}
 .road b{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);background:var(--sign);color:#fff;font:800 30px "Barlow Condensed";padding:4px 18px;border-radius:10px}
 @keyframes lane{from{top:-40px}to{top:130px}}
+/* phone mounted sideways: speed and gear on the left, messages on the right, road in the middle */
+@media (orientation:landscape) and (max-height:600px){
+  #hud{flex-direction:row;align-items:stretch;gap:12px;padding:calc(env(safe-area-inset-top) + 8px) calc(env(safe-area-inset-right) + 10px) calc(env(safe-area-inset-bottom) + 8px) calc(env(safe-area-inset-left) + 10px)}
+  #hud>div:first-child{width:min(260px,30vw)}
+  #hud>div:last-child{width:min(380px,40vw);display:flex;flex-direction:column;justify-content:flex-end}
+  .big{font-size:clamp(40px,14vh,76px)}
+  .card{padding:6px 10px}
+  #chips{margin-top:6px;gap:6px}.chip{font-size:13px;padding:4px 10px}
+  #say{font-size:17px;min-height:0;padding:8px 12px}
+  #bar{margin-top:6px}
+}
 @media(prefers-reduced-motion:reduce){.road i,#gearCard.shift{animation:none}}
 .opts{display:grid;gap:10px;margin:16px 0}
 .opts label{display:flex;justify-content:space-between;align-items:center;gap:12px;background:#171b22;border-radius:12px;padding:8px 12px}

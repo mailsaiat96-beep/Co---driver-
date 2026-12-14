@@ -91,6 +91,7 @@ h1{font:800 52px/1.05 "Barlow Condensed",sans-serif;margin:0 0 6px}
     </div>
     <button class="go" id="bGo">Start driving</button>
     <button class="go alt" id="bDemo" style="margin-top:10px">Try demo at home</button>
+    <button class="go alt" id="bVoice" style="margin-top:10px">Test voice</button>
     <p id="err"></p>
     <p class="note">Mount the phone on the dashboard with the back camera facing the road before you set off, and don't touch it while driving. The advice is a guide only; your eyes, the road and the rules come first. Gear changes are worked out from speed, so they're typical points for a small petrol car, not exact engine revs.</p>
   </div>
@@ -119,6 +120,12 @@ const BANDS={
 const ORD=['neutral','first','second','third','fourth','fifth','sixth'];
 
 // level 0 = tip (skipped if busy), 1 = gear call (replaces tips, queues after warnings), 2 = warning (interrupts)
+function speakRaw(text,flush){
+  if(NATIVE){try{NATIVE.speak(text,S.rate,!!flush)}catch(e){$('say').textContent='Voice error: '+e.message}return}
+  if(!TTS)return;if(flush)TTS.cancel();
+  const u=new SpeechSynthesisUtterance(text),v=TTS.getVoices();
+  u.voice=v.find(x=>/en-IN/i.test(x.lang))||v.find(x=>/^en/i.test(x.lang))||null;u.rate=S.rate;try{TTS.speak(u)}catch(e){}
+}
 function speak(text,key,cooldown,level=0){
   const now=Date.now();
   if(key&&S.cool[key]&&now-S.cool[key]<cooldown*1000)return;
@@ -129,13 +136,7 @@ function speak(text,key,cooldown,level=0){
   if(!afterWarn){S.lastSay=text;const el=$('say');el.textContent=text;el.classList.toggle('alert',level===2);S.lastLevel=level}
   S.lastSpokeAt=now;
   if(S.muted)return;
-  if(NATIVE){try{NATIVE.speak(text,S.rate,level>=1&&!afterWarn)}catch(e){}return}
-  if(!TTS)return;
-  if(level>=1&&!afterWarn)TTS.cancel();
-  const u=new SpeechSynthesisUtterance(text);
-  const v=TTS.getVoices();
-  u.voice=v.find(x=>/en-IN/i.test(x.lang))||v.find(x=>/^en/i.test(x.lang))||null;
-  u.rate=S.rate;try{TTS.speak(u)}catch(e){}
+  speakRaw(text,level>=1&&!afterWarn);
 }
 
 // ---------- speed ----------
@@ -162,26 +163,37 @@ function startGps(){
 const VEH=new Set(['car','truck','bus','motorcycle','bicycle']);
 async function startCam(){
   try{
-    S.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
+    S.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}},audio:false});
     $('cam').srcObject=S.stream;await $('cam').play();
   }catch(e){S.camOn=false;$('cAhead').textContent='Camera: off';return}
   $('cAhead').textContent='Loading road model…';
   try{
     let n=0;while(!window.cocoSsd&&n++<100)await new Promise(r=>setTimeout(r,100));
+    try{tf.enableProdMode();await tf.setBackend('webgl');await tf.ready()}catch(e){}
     S.model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    S.detMs=120;
     $('cAhead').textContent='Ahead: watching';
     detectLoop();
   }catch(e){$('cAhead').textContent='Road model failed to load';}
 }
+const DC=document.createElement('canvas'),DX=DC.getContext('2d',{willReadFrequently:false});
 async function detectLoop(){
   if(!S.running||!S.model)return;
   const v=$('cam');
-  if(v.readyState>=2){
-    let preds=[];try{preds=await S.model.detect(v,20,0.45)}catch(e){}
-    readTraffic(preds,v.videoWidth,v.videoHeight);
-    draw(preds,v.videoWidth,v.videoHeight);
+  if(v.readyState>=2&&!document.hidden){
+    // run the model on a small copy of the frame: much faster than the full video
+    const vw=v.videoWidth,vh=v.videoHeight,dw=320,dh=Math.round(320*vh/vw);
+    if(DC.width!==dw||DC.height!==dh){DC.width=dw;DC.height=dh}
+    DX.drawImage(v,0,0,dw,dh);
+    const t0=performance.now();
+    let preds=[];try{preds=await S.model.detect(DC,15,0.45)}catch(e){}
+    S.detMs=S.detMs*0.7+(performance.now()-t0)*0.3;
+    const k=vw/dw;for(const p of preds)p.bbox=p.bbox.map(n=>n*k);
+    readTraffic(preds,vw,vh);
+    draw(preds,vw,vh);
   }
-  setTimeout(detectLoop,250);
+  // give the phone breathing room: wait longer if the model is slow on this device
+  setTimeout(detectLoop,Math.max(150,S.detMs*1.5));
 }
 function readTraffic(preds,w,h){
   const veh=preds.filter(p=>VEH.has(p.class));
@@ -192,8 +204,9 @@ function readTraffic(preds,w,h){
   S.traffic=ahead>0.5?'close':veh.length>=5||ahead>0.3?'heavy':veh.length>=2?'light':'none';
 }
 function draw(preds,w,h){
-  const c=$('ov'),r=c.getBoundingClientRect();c.width=r.width;c.height=r.height;
-  const g=c.getContext('2d'),s=Math.max(r.width/w,r.height/h),ox=(r.width-w*s)/2,oy=(r.height-h*s)/2;
+  const c=$('ov'),r=c.getBoundingClientRect();
+  if(c.width!==Math.round(r.width)||c.height!==Math.round(r.height)){c.width=r.width;c.height=r.height}
+  const g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);const s=Math.max(r.width/w,r.height/h),ox=(r.width-w*s)/2,oy=(r.height-h*s)/2;
   g.lineWidth=3;g.font='600 14px Barlow';
   for(const p of preds){if(!VEH.has(p.class)&&p.class!=='person')continue;
     const[x,y,bw,bh]=p.bbox,cx=(x+bw/2)/w,near=cx>0.3&&cx<0.7&&bh/h>0.3;
@@ -287,6 +300,20 @@ function end(){
 }
 $('bGo').onclick=()=>begin(false);
 $('bDemo').onclick=()=>begin(true);
+function voiceStatus(){
+  if(NATIVE){try{return NATIVE.status()}catch(e){return 'ready'}}
+  return TTS?'ready':'none';
+}
+$('bVoice').onclick=()=>{
+  S.rate=+$('oRate').value;S.muted=false;
+  const st=voiceStatus();
+  const msg={ready:'Voice is working.',starting:'Voice engine is still starting. Try again in a few seconds.',
+    muted:'Your media volume is at zero. Turn it up with the volume buttons.',
+    failed:'No text-to-speech engine found. Install or enable "Speech Services by Google" in Android settings, under Text-to-speech output.',
+    none:'This browser has no voice. Open the app in Chrome.'}[st]||st;
+  $('err').textContent=msg;
+  if(st==='ready'||st==='muted'){S.lastSpokeAt=0;S.lastLevel=0;speakRaw('Voice check. Co-driver is ready.',true)}
+};
 $('bStop').onclick=end;
 $('bRepeat').onclick=()=>{const t=S.lastSay;S.lastSpokeAt=0;speak(t,null,0,1)};
 $('bMute').onclick=()=>{S.muted=!S.muted;$('bMute').textContent=S.muted?'Unmute':'Mute';if(S.muted){TTS&&TTS.cancel();NATIVE&&NATIVE.stop()}};

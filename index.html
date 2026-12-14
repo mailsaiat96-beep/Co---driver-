@@ -101,7 +101,8 @@ h1{font:800 52px/1.05 "Barlow Condensed",sans-serif;margin:0 0 6px}
 <script>
 {
 const $=id=>document.getElementById(id);
-const TTS=window.speechSynthesis||null;
+const NATIVE=window.AndroidTTS||null;
+const TTS=NATIVE?null:(window.speechSynthesis||null);
 window.addEventListener('error',e=>{const el=document.getElementById('say');if(el)el.textContent='Error: '+e.message});
 const S={gears:5,rate:1,camOn:true,demo:false,running:false,muted:false,
   speed:0,speedHist:[],gear:0,pendingGear:null,pendingSince:0,
@@ -127,7 +128,9 @@ function speak(text,key,cooldown,level=0){
   if(key)S.cool[key]=now;
   if(!afterWarn){S.lastSay=text;const el=$('say');el.textContent=text;el.classList.toggle('alert',level===2);S.lastLevel=level}
   S.lastSpokeAt=now;
-  if(S.muted||!TTS)return;
+  if(S.muted)return;
+  if(NATIVE){try{NATIVE.speak(text,S.rate,level>=1&&!afterWarn)}catch(e){}return}
+  if(!TTS)return;
   if(level>=1&&!afterWarn)TTS.cancel();
   const u=new SpeechSynthesisUtterance(text);
   const v=TTS.getVoices();
@@ -268,7 +271,7 @@ async function begin(demo){
   try{TTS&&TTS.getVoices()}catch(e){}
   $('dSpeed').oninput=()=>{$('spd').textContent=$('dSpeed').value};
   speak(demo?'Demo mode. Move the speed slider and I will guide you.':'Co-driver is on. Drive safely, I will guide you.','hello',0,1);
-  if(!TTS)$('say').textContent='No voice in this viewer. Open the app in Chrome to hear guidance.';
+  if(!TTS&&!NATIVE)$('say').textContent='No voice in this viewer. Open the app in Chrome to hear guidance.';
   try{navigator.wakeLock?.request('screen').then(w=>S.wake=w,()=>{})}catch(e){}
   if(!demo){try{startGps()}catch(e){}}else $('cGps').textContent='GPS: demo';
   if(S.camOn)startCam().catch(()=>{});else $('cAhead').textContent='Camera: off';
@@ -278,7 +281,7 @@ function end(){
   if(S.watch!=null)navigator.geolocation.clearWatch(S.watch);
   S.stream?.getTracks().forEach(t=>t.stop());S.stream=null;
   try{S.wake?.release()}catch(e){}
-  TTS&&TTS.cancel();
+  TTS&&TTS.cancel();NATIVE&&NATIVE.stop();
   $('hud').classList.add('hidden');$('start').classList.remove('hidden');
   const c=$('ov');c.getContext('2d').clearRect(0,0,c.width,c.height);
 }
@@ -286,7 +289,7 @@ $('bGo').onclick=()=>begin(false);
 $('bDemo').onclick=()=>begin(true);
 $('bStop').onclick=end;
 $('bRepeat').onclick=()=>{const t=S.lastSay;S.lastSpokeAt=0;speak(t,null,0,1)};
-$('bMute').onclick=()=>{S.muted=!S.muted;$('bMute').textContent=S.muted?'Unmute':'Mute';if(S.muted&&TTS)TTS.cancel()};
+$('bMute').onclick=()=>{S.muted=!S.muted;$('bMute').textContent=S.muted?'Unmute':'Mute';if(S.muted){TTS&&TTS.cancel();NATIVE&&NATIVE.stop()}};
 document.addEventListener('visibilitychange',async()=>{if(S.running&&document.visibilityState==='visible'){try{S.wake=await navigator.wakeLock?.request('screen')}catch(e){}}});
 }
 </script>
